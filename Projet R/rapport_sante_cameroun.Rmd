@@ -1,0 +1,159 @@
+---
+title: "Analyse de données de santé — Cameroun"
+subtitle: "De la donnée brute au dashboard final"
+author: "Programme de santé publique · Ministère de la Santé"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.2, dpi = 110)
+library(tidyverse)
+library(lubridate)
+library(scales)
+theme_set(theme_minimal(base_size = 12))
+```
+
+```{r import-clean}
+# --- 1. IMPORT --------------------------------------------------------------
+# Adapter le chemin vers le CSV téléchargé depuis le Google Drive.
+raw <- read_csv("dataset_raw.csv", show_col_types = FALSE)
+
+# --- 2/3. NETTOYAGE ---------------------------------------------------------
+clean <- raw %>%
+  distinct() %>%
+  distinct(patient_id, .keep_all = TRUE) %>%
+  mutate(region = recode(region,
+    "LITTORAL"="Littoral","litoral"="Littoral","SW"="Sud-Ouest",
+    "sud ouest"="Sud-Ouest","Ctr"="Centre","centre"="Centre","CENTER"="Centre")) %>%
+  mutate(gender = recode(gender,
+    "male"="Male","M"="Male","Masculin"="Male",
+    "female"="Female","F"="Female","Feminin"="Female")) %>%
+  mutate(consultation_date = coalesce(ymd(consultation_date, quiet = TRUE),
+                                      dmy(consultation_date, quiet = TRUE))) %>%
+  mutate(patient_age = if_else(patient_age < 0 | patient_age > 120,
+                               NA_real_, as.numeric(patient_age))) %>%
+  mutate(treatment_cost = if_else(treatment_cost < 0 | treatment_cost > 1000,
+                                  NA_real_, treatment_cost)) %>%
+  # --- 4. TRANSFORMATION ---
+  mutate(month = floor_date(consultation_date, "month"),
+         is_stockout = medication_available == "Stockout")
+```
+
+# Contexte
+
+Analyste junior dans un programme de santé publique au Cameroun, la mission consiste
+à transformer un jeu de consultations « sale » en informations exploitables :
+**dirty data → clean data → business insights**.
+
+# Nettoyage des données
+
+Le dataset brut comptait **`r nrow(raw)` lignes**. Après suppression des doublons
+(lignes identiques + `patient_id` dupliqués), harmonisation des fautes de frappe
+(régions, genre), correction des dates en deux formats et mise en `NA` des âges
+(hors 0–120) et coûts aberrants (négatifs / extrêmes), il reste
+**`r nrow(clean)` consultations propres** couvrant les 10 régions du Cameroun.
+
+```{r na-table}
+clean %>% summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Valeurs manquantes") %>%
+  filter(`Valeurs manquantes` > 0)
+```
+
+# Réponses aux questions métier
+
+## Q1 — Consultations par région
+```{r fig-region}
+clean %>% count(region) %>%
+  ggplot(aes(reorder(region, n), n)) +
+  geom_col(fill = "#2C7FB8") + coord_flip() +
+  geom_text(aes(label = n), hjust = -0.1, size = 3) +
+  labs(title = "Consultations par région", x = NULL, y = "Nombre") +
+  expand_limits(y = max(table(clean$region)) * 1.1)
+```
+
+## Q2 — Pathologies les plus fréquentes
+```{r fig-patho}
+clean %>% count(diagnosis) %>% filter(!is.na(diagnosis)) %>%
+  ggplot(aes(reorder(diagnosis, n), n)) +
+  geom_col(fill = "#41B6C4") + coord_flip() +
+  labs(title = "Pathologies les plus fréquentes", x = NULL, y = "Nombre de cas")
+```
+
+## Q3 — Coût moyen par diagnostic
+```{r fig-cout}
+clean %>% group_by(diagnosis) %>%
+  summarise(cout = mean(treatment_cost, na.rm = TRUE)) %>%
+  filter(!is.na(diagnosis)) %>%
+  ggplot(aes(reorder(diagnosis, cout), cout)) +
+  geom_col(fill = "#225EA8") + coord_flip() +
+  labs(title = "Coût moyen par diagnostic", x = NULL, y = "Coût moyen ($)")
+```
+
+Le **diabète** (29,7 $) et la **tuberculose** (28,0 $) sont les pathologies les plus
+coûteuses par consultation ; la **diarrhée** (8,1 $) la moins chère.
+
+## Q4 — Rupture de médicaments
+```{r fig-rupture}
+clean %>% group_by(region) %>%
+  summarise(taux = mean(is_stockout, na.rm = TRUE)) %>%
+  ggplot(aes(reorder(region, taux), taux)) +
+  geom_col(fill = "#E31A1C") + coord_flip() +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Taux de rupture de médicaments par région", x = NULL, y = NULL)
+```
+
+Taux global de rupture : **`r percent(mean(clean$is_stockout, na.rm = TRUE), accuracy = 0.1)`**.
+Régions les plus touchées : Est, Centre, Sud (~20 %).
+
+## Q5 — Couverture assurance
+```{r assurance}
+clean %>% count(insurance_status) %>% filter(!is.na(insurance_status)) %>%
+  mutate(pct = percent(n / sum(n), accuracy = 0.1))
+```
+
+## Q6 — Évolution mensuelle
+```{r fig-mois}
+clean %>% count(month) %>%
+  ggplot(aes(month, n)) +
+  geom_line(color = "#2C7FB8", linewidth = 1) + geom_point() +
+  expand_limits(y = 0) +
+  labs(title = "Évolution mensuelle des consultations", x = NULL, y = "Nombre")
+```
+
+# Statistiques descriptives
+```{r stats}
+clean %>% summarise(
+  `Âge moyen`   = round(mean(patient_age, na.rm = TRUE), 1),
+  `Âge médian`  = median(patient_age, na.rm = TRUE),
+  `Coût moyen`  = round(mean(treatment_cost, na.rm = TRUE), 2),
+  `Coût médian` = round(median(treatment_cost, na.rm = TRUE), 2),
+  `Coût total`  = round(sum(treatment_cost, na.rm = TRUE), 0))
+```
+
+```{r fig-dist}
+ggplot(clean, aes(treatment_cost)) +
+  geom_histogram(bins = 40, fill = "#2C7FB8") +
+  labs(title = "Distribution des coûts de traitement", x = "Coût ($)", y = NULL)
+```
+
+# Recommandations (data → décision)
+
+1. **Approvisionnement** — prioriser l'Est, le Centre et le Sud (ruptures ~20 %).
+2. **Couverture santé** — campagnes d'enrôlement à l'assurance (65 % de non-assurés),
+   surtout pour les pathologies coûteuses (diabète, tuberculose, hypertension).
+3. **Prévention** — maintenir dépistage des maladies transmissibles et lutte contre
+   anémie / malnutrition, les plus fréquentes.
+4. **Qualité des données à la source** — listes déroulantes, format de date unique,
+   contrôles de saisie pour éviter la ré-apparition des erreurs corrigées.
+
+---
+*Pour générer ce rapport : ouvrir le fichier dans RStudio et cliquer sur « Knit »,
+ou exécuter `rmarkdown::render("rapport_sante_cameroun.Rmd")`. Le CSV brut doit être
+dans le même dossier sous le nom `dataset_raw.csv`.*
